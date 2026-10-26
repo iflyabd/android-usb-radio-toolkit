@@ -48,7 +48,10 @@ The original modules are built with debug info: `88x2bu.ko` is 168 MB,
 `aarch64-linux-gnu-strip --strip-debug`, which removes only DWARF sections.
 The symbol table and the `__versions` CRC section (needed for
 `CONFIG_MODVERSIONS`) are untouched, so the modules load exactly like the
-originals. `drivers/SHA256SUMS` covers the shipped files.
+originals. Verified section by section: every allocated section
+(`.text`, `.rodata`, `.data`, `__bug_table`, `__jump_table`, `.altinstructions`,
+`.plt`) is byte-identical to the unstripped originals. `drivers/SHA256SUMS`
+covers the shipped files.
 
 ## Load order
 
