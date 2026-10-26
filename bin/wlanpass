@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""wlanpass - Hex Input -> WiFi Password (restored Termux tool)
+Logic: each hex digit X -> (15 - X) in hex. Output: "wlan" + converted_6_chars
+Example: wlanpass 5c4628 -> wlana3b9d7
+         wlanpass 123abc -> wlanedc543
+         wlanpass "1 2 3 a b c" -> wlanedc543
+         wlanpass --fh fh_123abc -> wlanedc543
+         wlanpass --fh fh_123abc_5G -> wlanedc543
+         wlanpass --fh -> scan via termux-wifi-scaninfo, print all fh_ passwords
+"""
+import sys, re, json, subprocess
+
+def convert(hex6):
+    """6 hex chars -> wlan + nibble complement (15-X per digit)."""
+    h = re.sub(r'\s+', '', hex6).strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{6}', h):
+        raise ValueError(f"need exactly 6 hex chars, got {hex6!r}")
+    return "wlan" + "".join(format(15 - int(c, 16), 'x') for c in h)
+
+def convert_ssid(ssid):
+    """fh_XXXXXX or fh_XXXXXX_5G -> password. Returns None if not matching."""
+    ssid = ssid.strip()
+    m = re.fullmatch(r'fh_([0-9a-fA-F]{6})(_5G)?', ssid)
+    if not m:
+        return None
+    return convert(m.group(1))
+
+def scan_fh():
+    try:
+        out = subprocess.run(["termux-wifi-scaninfo"],
+                             capture_output=True, text=True, timeout=15)
+        data = json.loads(out.stdout)
+    except Exception as e:
+        print(f"[-] scan failed (need termux-api + location on): {e}", file=sys.stderr)
+        sys.exit(1)
+    found = []
+    for e in data:
+        ssid = e.get("ssid", "")
+        if convert_ssid(ssid):
+            found.append((ssid, convert_ssid(ssid)))
+    # dedupe by ssid, keep order
+    seen = set()
+    uniq = []
+    for s, p in found:
+        if s not in seen:
+            seen.add(s)
+            uniq.append((s, p))
+    if not uniq:
+        print("[-] no fh_XXXXXX networks in scan")
+    for s, p in sorted(uniq):
+        print(f"{s}: {p}")
+
+def usage():
+    print(__doc__)
+    print("usage:")
+    print("  wlanpass 5c4628             -> wlana3b9d7")
+    print("  wlanpass fh_5c4628         -> wlana3b9d7")
+    print("  wlanpass --fh fh_123abc    -> wlanedc543")
+    print("  wlanpass --fh              -> scan and list all fh_ passwords")
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        usage()
+        return
+    if args and args[0] == "--fh":
+        if len(args) >= 2:
+            pw = convert_ssid(args[1])
+            if not pw:
+                print(f"[-] invalid fh SSID: {args[1]!r} (want fh_XXXXXX or fh_XXXXXX_5G)", file=sys.stderr)
+                sys.exit(1)
+            print(pw)
+        else:
+            scan_fh()
+        return
+    if args:
+        raw = " ".join(args).strip()
+        # allow fh_ prefix directly without --fh
+        pw = convert_ssid(raw)
+        if pw:
+            print(pw)
+            return
+        try:
+            print(convert(raw))
+        except ValueError as e:
+            print(f"[-] {e}", file=sys.stderr)
+            sys.exit(1)
+        return
+    # interactive
+    try:
+        raw = input("hex (6 chars, e.g. 5c4628): ").strip()
+    except EOFError:
+        print("[-] no input", file=sys.stderr)
+        sys.exit(1)
+    pw = convert_ssid(raw)
+    if pw:
+        print(pw)
+        return
+    try:
+        print(convert(raw))
+    except ValueError as e:
+        print(f"[-] {e}", file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""usbwlan-socks - IPv4-only SOCKS5 proxy for Termux/Android via Parrot USB wifi.
+
+Listens on 127.0.0.1:1080 (shared net ns, reachable from Termux + Android apps).
+Parrot has working DNS+internet via mt7601u (wlx...); Android netd does not know
+that iface, so a VPN app (SocksDroid/v2rayNG/NekoBox) forwards system traffic
+here and it egresses via Parrot/wlx.
+
+Supports: CONNECT (TCP) + UDP ASSOCIATE (for VPN-app DNS, e.g. to 192.168.1.1
+or 8.8.8.8). No auth, IPv4-only (Parrot wlx has no usable IPv6 route).
+
+Usage: usbwlan-socks {start|stop|restart|status|run}
+"""
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+
+HOST = "127.0.0.1"
+PORT = 1080
+PIDFILE = "/tmp/usbwlan-socks.pid"
+LOGFILE = "/tmp/usbwlan-socks.log"
+BUFSIZE = 65536
+
+
+def log(msg):
+    try:
+        with open(LOGFILE, "a") as f:
+            f.write(time.strftime("%F %T ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def connect4(host, port, timeout=10):
+    last = None
+    for af, st, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        try:
+            s = socket.socket(af, st, proto)
+            s.settimeout(timeout)
+            s.connect(sa)
+            return s
+        except Exception as e:
+            last = e
+            try:
+                s.close()
+            except Exception:
+                pass
+    raise OSError("IPv4 connect to %s:%s failed: %r" % (host, port, last))
+
+
+def relay(a, b):
+    try:
+        while True:
+            r, _, _ = select.select([a, b], [], [], 60)
+            if not r:
+                break
+            for s in r:
+                o = b if s is a else a
+                data = s.recv(BUFSIZE)
+                if not data:
+                    return
+                o.sendall(data)
+    except Exception:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def recvn(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise OSError("eof")
+        buf += chunk
+    return buf
+
+
+def socks_reply(client, rep):
+    client.sendall(struct.pack("!BBBB", 5, rep, 0, 1) + b"\x00\x00\x00\x00\x00\x00")
+
+
+def parse_addr(buf, off, atyp):
+    if atyp == 1:  # IPv4
+        ip = socket.inet_ntoa(buf[off:off + 4])
+        port = struct.unpack("!H", buf[off + 4:off + 6])[0]
+        return ip, port, off + 6
+    if atyp == 3:  # DOMAIN
+        ln = buf[off]
+        host = buf[off + 1:off + 1 + ln].decode("utf-8", "replace")
+        port = struct.unpack("!H", buf[off + 1 + ln:off + 3 + ln])[0]
+        return host, port, off + 3 + ln
+    raise OSError("IPv6 not supported")
+
+
+def udp_relay(tcp_conn, udp_sock):
+    """Forward SOCKS5 UDP datagrams to IPv4 upstream and back. Ends on TCP close."""
+    udp_sock.settimeout(10)
+    client_addr = None
+    tcp_conn.settimeout(10)
+    stop = threading.Event()
+
+    def watch_tcp():
+        try:
+            while not stop.is_set():
+                d = tcp_conn.recv(1)
+                if not d:
+                    break
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    t = threading.Thread(target=watch_tcp, daemon=True)
+    t.start()
+    try:
+        while not stop.is_set():
+            try:
+                data, src = udp_sock.recvfrom(BUFSIZE)
+            except socket.timeout:
+                continue
+            except Exception as e:
+                log("udp recv error: %r" % (e,))
+                time.sleep(0.2)
+                continue
+            if len(data) < 10:
+                continue
+            frag = data[2]
+            if frag != 0:
+                continue
+            atyp = data[3]
+            try:
+                if atyp == 1:
+                    dst_ip = socket.inet_ntoa(data[4:8])
+                    dst_port = struct.unpack("!H", data[8:10])[0]
+                    payload = data[10:]
+                elif atyp == 3:
+                    ln = data[4]
+                    dst_ip = data[5:5 + ln].decode("utf-8", "replace")
+                    dst_port = struct.unpack("!H", data[5 + ln:7 + ln])[0]
+                    payload = data[7 + ln:]
+                else:
+                    continue
+            except Exception:
+                continue
+            if client_addr is None:
+                client_addr = src
+            elif src != client_addr:
+                # learn new source (client port may change); keep latest
+                client_addr = src
+            try:
+                up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                up.settimeout(8)
+                up.sendto(payload, (dst_ip, dst_port))
+                resp, _ = up.recvfrom(BUFSIZE)
+                up.close()
+            except Exception as e:
+                log("udp upstream %s:%s failed: %r" % (dst_ip, dst_port, e))
+                continue
+            try:
+                ipb = socket.inet_aton(socket.gethostbyname(dst_ip))
+            except Exception:
+                try:
+                    ipb = socket.inet_aton(dst_ip)
+                except Exception:
+                    continue
+            hdr = struct.pack("!BBBB", 0, 0, 0, 1) + ipb + struct.pack("!H", dst_port)
+            try:
+                udp_sock.sendto(hdr + resp, client_addr)
+            except Exception:
+                break
+    finally:
+        stop.set()
+        try:
+            udp_sock.close()
+        except Exception:
+            pass
+
+
+def handle(client):
+    peer = ""
+    try:
+        peer = str(client.getpeername())
+    except Exception:
+        pass
+    try:
+        client.settimeout(15)
+        ver, nmethods = struct.unpack("!BB", recvn(client, 2))
+        if ver != 5:
+            client.close()
+            return
+        recvn(client, nmethods)
+        client.sendall(b"\x05\x00")  # no-auth
+        ver, cmd, _, atyp = struct.unpack("!BBBB", recvn(client, 4))
+        if ver != 5:
+            client.close()
+            return
+        if atyp == 1:
+            raw = recvn(client, 6)
+            host = socket.inet_ntoa(raw[:4])
+            port = struct.unpack("!H", raw[4:6])[0]
+        elif atyp == 3:
+            ln = struct.unpack("!B", recvn(client, 1))[0]
+            host = recvn(client, ln).decode("utf-8", "replace")
+            port = struct.unpack("!H", recvn(client, 2))[0]
+        elif atyp == 4:
+            recvn(client, 16 + 2)
+            socks_reply(client, 8)
+            client.close()
+            return
+        else:
+            socks_reply(client, 1)
+            client.close()
+            return
+        if cmd == 1:  # CONNECT
+            try:
+                upstream = connect4(host, port, timeout=10)
+            except Exception as e:
+                log("connect %s:%s from %s failed: %r" % (host, port, peer, e))
+                try:
+                    socks_reply(client, 5)
+                except Exception:
+                    pass
+                client.close()
+                return
+            socks_reply(client, 0)
+            client.settimeout(None)
+            upstream.settimeout(None)
+            relay(client, upstream)
+            return
+        if cmd == 3:  # UDP ASSOCIATE
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_sock.bind((HOST, 0))
+            bound_port = udp_sock.getsockname()[1]
+            client.sendall(struct.pack("!BBBB", 5, 0, 0, 1)
+                           + socket.inet_aton("127.0.0.1") + struct.pack("!H", bound_port))
+            log("udp-associate from %s -> 127.0.0.1:%d" % (peer, bound_port))
+            udp_relay(client, udp_sock)
+            try:
+                client.close()
+            except Exception:
+                pass
+            return
+        socks_reply(client, 7)
+        client.close()
+    except Exception as e:
+        log("handle error from %s: %r" % (peer, e))
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def serve():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, PORT))
+    srv.listen(50)
+    log("listening on %s:%d" % (HOST, PORT))
+    while True:
+        try:
+            c, _ = srv.accept()
+        except Exception as e:
+            # never let an accept error kill the daemon (uplink flaps, EMFILE, ...)
+            log("accept error (daemon survives): %r" % (e,))
+            time.sleep(0.2)
+            continue
+        try:
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+        except Exception as e:
+            log("thread spawn error: %r" % (e,))
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def port_listening():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect((HOST, PORT))
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def pid_alive():
+    """Return pid only if it is really our daemon (guards against PID reuse)."""
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+    except Exception:
+        return None
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmd = f.read().decode("utf-8", "replace")
+        if "usbwlan-socks" not in cmd:
+            return None
+    except Exception:
+        return None
+    return pid
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "run":
+        serve()
+    elif cmd == "start":
+        pid = pid_alive()
+        if pid:
+            if port_listening():
+                print("[*] already running (pid %d)." % pid)
+                return 0
+            print("[!] pid %d alive but port closed - stale, restarting." % pid)
+            try:
+                os.unlink(PIDFILE)
+            except Exception:
+                pass
+        import subprocess
+        with open(LOGFILE, "a") as lf:
+            lf.write("--- start ---\n")
+        p = subprocess.Popen([sys.executable, __file__, "run"],
+                             stdout=open(LOGFILE, "a"), stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(PIDFILE, "w") as f:
+            f.write(str(p.pid))
+        print("[+] started (pid %d) on %s:%d." % (p.pid, HOST, PORT))
+        return 0
+    elif cmd == "stop":
+        pid = pid_alive()
+        if not pid:
+            try:
+                os.unlink(PIDFILE)
+            except Exception:
+                pass
+            print("[*] not running.")
+            return 0
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        time.sleep(1)
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            os.unlink(PIDFILE)
+        except Exception:
+            pass
+        print("[+] stopped.")
+        return 0
+    elif cmd == "restart":
+        import subprocess
+        subprocess.call([sys.executable, __file__, "stop"])
+        return subprocess.call([sys.executable, __file__, "start"])
+    else:
+        pid = pid_alive()
+        if pid:
+            print("socks: running (pid %d) on %s:%d" % (pid, HOST, PORT))
+        else:
+            print("socks: stopped (or stale pidfile)")
+        if port_listening():
+            print("listen: OK (%s:%d reachable)" % (HOST, PORT))
+        else:
+            print("listen: FAIL (backend down - run 'usbwlan-socks start')")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,75 @@
+#!/bin/bash
+# 11rwlan - OnePlus 11R builtin Wi-Fi (qca6490/QCNFA765) manager for Parrot chroot
+# Usage: 11rwlan on|off|monitor|status
+#   on      : builtin managed UP (normal use; needs vendor stack - reboot if USB-swapped)
+#   off     : builtin interfaces DOWN (keeps driver; Android Wi-Fi toggle in Settings too)
+#   monitor : builtin mon0 monitor for passive capture (no injection on qca6490)
+#   status  : builtin driver / interface state
+# NOTE: USB (kosN) and builtin (vendor) stacks share cfg80211 and are mutually
+# exclusive. If `usbwlan on` swapped the stack, builtin files cannot reload
+# without reboot -> `11rwlan on` will offer to reboot.
+set -uo pipefail
+
+builtin_ifaces() { iw dev 2>/dev/null | grep Interface | awk '{print $2}'; }
+
+builtin_present() {
+  # vendor stack signs: qca module live OR phy0 driver cnss_pci
+  grep -qE "^qca6490 |^qca_cld3" /proc/modules 2>/dev/null && return 0
+  for i in /sys/class/net/*; do
+    [ -e "$i/device/driver" ] || continue
+    [ "$(basename "$(readlink "$i/device/driver" 2>/dev/null)")" = "cnss_pci" ] && return 0
+  done
+  return 1
+}
+
+case "${1:-status}" in
+  on)
+    if ! builtin_present; then
+      echo "[!] Builtin stack not loaded (USB stack active)." >&2
+      echo "    Vendor qca modules cannot reload from chroot files -> reboot restores builtin." >&2
+      read -rp "Reboot phone now to restore builtin Wi-Fi? [y/N] " _yn || exit 1
+      if [[ "${_yn:-}" =~ ^[Yy]$ ]]; then
+        echo "[*] Rebooting..."; reboot 2>/dev/null || /proc/1/root/system/bin/reboot 2>/dev/null || echo "Run reboot from Android." >&2
+      fi
+      exit 1
+    fi
+    echo "[*] Disable Android Wi-Fi in Settings first (chroot cannot call svc/cmd)."
+    rfkill unblock all 2>/dev/null || true
+    iw dev mon0 del 2>/dev/null || true
+    ip link set wlan0 up 2>/dev/null || true
+    echo "[+] 11rwlan ON:"; ip link show wlan0 2>/dev/null | head -n2
+    echo "[*] Two uses: (1) NORMAL internet: leave Android Wi-Fi ON (phone icon);"
+    echo "    chroot shares the netns, so Parrot is online automatically - no setup."
+    echo "    (2) PENTEST: '11rwlan monitor' (mon0) or airgeddon-phone (passive RX;"
+    echo "    deauth needs USB). chroot scan: 'iw dev wlan0 scan'."
+    ;;
+  off)
+    if ! builtin_present; then echo "[*] Builtin stack not loaded (USB mode?). Nothing to turn off."; exit 0; fi
+    iw dev mon0 del 2>/dev/null || true
+    for i in $(builtin_ifaces); do
+      case "$i" in wlan0|p2p0) ip link set "$i" down 2>/dev/null || true;; esac
+    done
+    echo "[+] 11rwlan OFF: wlan0/p2p0 down, mon0 removed. Re-enable Android Wi-Fi in Settings if needed."
+    ;;
+  monitor)
+    if ! builtin_present; then echo "[!] Builtin stack not loaded. Reboot to restore, or use 'usbwlan monitor'." >&2; exit 1; fi
+    rfkill unblock all 2>/dev/null || true
+    ip link set wlan0 down 2>/dev/null || true
+    sleep 1
+    iw dev mon0 info >/dev/null 2>&1 || iw phy phy0 interface add mon0 type monitor 2>/dev/null || true
+    ip link set mon0 up 2>/dev/null || true
+    if iw dev mon0 info 2>/dev/null | grep -q "type monitor"; then
+      echo "[+] 11rwlan MONITOR on mon0 (RX only, no injection). Select mon0 in airgeddon."
+    else
+      echo "[!] mon0 failed." >&2; iw dev 2>&1 | head -n 12; exit 1
+    fi
+    ;;
+  status)
+    echo "--- builtin stack ---"
+    builtin_present && echo "loaded" || echo "NOT loaded (USB mode or fresh?)"
+    grep -E "^qca" /proc/modules 2>/dev/null || echo "no qca module"
+    echo "--- interfaces ---"; iw dev 2>/dev/null | head -n 20 || echo "no wifi interfaces"
+    ;;
+  *)
+    echo "Usage: 11rwlan {on|off|monitor|status}"; exit 1;;
+esac

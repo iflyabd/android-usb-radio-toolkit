@@ -1,0 +1,31 @@
+#!/bin/bash
+# cellwan-watch - lightweight watchdog: keeps cellular bridge alive.
+# Covers non-NM events (cellular handover, data toggle, manual route flush).
+# Started automatically by `cellwan on`. Honors `cellwan off` flag.
+LOG=/tmp/cellwan-watch.log
+if ! mkdir /tmp/cellwan-watch.lock.d 2>/dev/null; then
+  # lock exists: live check, else stale (reboot/kill-9) -> take over
+  WPID=$(cat /tmp/cellwan-watch.pid 2>/dev/null || true)
+  if [ -n "${WPID:-}" ] && [ -d "/proc/$WPID" ] && grep -q "cellwan-watch" /proc/$WPID/cmdline 2>/dev/null; then
+    echo "watch already running"; exit 0
+  fi
+  rmdir /tmp/cellwan-watch.lock.d 2>/dev/null || true
+  mkdir /tmp/cellwan-watch.lock.d 2>/dev/null || { echo "watch already running"; exit 0; }
+fi
+trap 'rm -f /tmp/cellwan-watch.pid; rmdir /tmp/cellwan-watch.lock.d 2>/dev/null || true' EXIT INT TERM
+echo $$ > /tmp/cellwan-watch.pid 2>/dev/null || true
+while true; do
+  if [ ! -e /tmp/cellwan.disabled ]; then
+    HAVE_ROUTE=0; HAVE_DNS=0
+    case "$(ip route show default 2>/dev/null)" in
+      *"dev rmnet_data"*) HAVE_ROUTE=1;;
+    esac
+    grep -qE "^nameserver[[:space:]]" /etc/resolv.conf 2>/dev/null && HAVE_DNS=1
+    if [ "$HAVE_ROUTE" = "0" ] || [ "$HAVE_DNS" = "0" ]; then
+      if /usr/local/bin/cellwan-repair >/dev/null 2>&1; then
+        echo "$(date +%H:%M:%S) repaired bridge" >> "$LOG" 2>/dev/null || true
+      fi
+    fi
+  fi
+  sleep 20
+done

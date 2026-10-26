@@ -1,0 +1,23 @@
+#!/bin/bash
+# cellwan-repair - fast silent cellular bridge repair (shared helper).
+# Used by: cellwan on, NM dispatcher (99-cellwan-keep), cellwan-watch.
+# Never touches wifi ifaces, NM, or drivers. No ping test (callers decide).
+# Exit 0 = bridge present, 1 = nothing to do / failed.
+set -uo pipefail
+[ -e /tmp/cellwan.disabled ] && exit 1
+IF=""
+for i in /sys/class/net/rmnet_data*; do
+  [ -d "$i" ] || continue
+  N=$(basename "$i")
+  ip -4 -o addr show dev "$N" 2>/dev/null | grep -q "inet " && { IF="$N"; break; }
+done
+[ -n "$IF" ] || exit 1
+GW=$(ip route show table all 2>/dev/null | awk -v IF="$IF" '$1=="default" && $2=="via" {for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)==IF){print $3; exit}}')
+[ -n "${GW:-}" ] || exit 1
+ip link set "$IF" up 2>/dev/null || true
+ip route replace default via "$GW" dev "$IF" metric 500 2>/dev/null || exit 1
+for d in 8.8.8.8 1.1.1.1; do
+  grep -qE "^nameserver[[:space:]]+$d([[:space:]]|$)" /etc/resolv.conf 2>/dev/null \
+    || echo "nameserver $d" >> /etc/resolv.conf 2>/dev/null || true
+done
+exit 0

@@ -1,0 +1,133 @@
+#!/bin/bash
+# usbbt - UGREEN BT6.0 (33fa:0012, Barrot BR8554) USB adapter manager for Parrot chroot
+# Makes the dongle a native Parrot BT controller: hci0 UP + bluetoothd + tools.
+# Usage: usbbt on|off|status
+#   on     : driver stack (reboot-safe, CI-tested Barrot quirk) + bind + hci up +
+#            bluetoothd, so bluetoothctl/hcitool/bettercap see hci0. Run AFTER replug.
+#   off    : hci down (driver stays loaded for replug).
+#   status : device / driver / hci / services state.
+# Notes:
+# - Barrot firmware hangs on extended-features probes; CI modules in
+#   /root/wlan/kosN-bt carry the skip-quirk (patches/btusb-barrot-33fa0012-quirk).
+# - Replug: re-run `on` (auto-bind via alias now, no new_id needed).
+# - Reboot: re-run `on` (re-insmods the stack).
+# - BLE `hcitool lescan` may fail on this chip (Set scan params I/O error);
+#   classic scan + bluetoothctl discovery work.
+set -uo pipefail
+K=/root/wlan/kosN-bt
+
+usb_hci() {
+  for h in /sys/class/bluetooth/*; do
+    [ -e "$h" ] || continue
+    H=$(basename "$h")
+    case "$(readlink "/sys/class/bluetooth/$H/device" 2>/dev/null)" in
+      *2-1*) echo "$H"; return 0;;
+    esac
+  done
+  # fallback: first USB HCI
+  for h in /sys/class/bluetooth/*; do
+    [ -e "$h" ] || continue
+    H=$(basename "$h")
+    if [ "$(cat /sys/class/bluetooth/$H/hci_bus 2>/dev/null)" = "USB" ]; then echo "$H"; return 0; fi
+  done
+  return 1
+}
+
+ensure_stack() {
+  grep -q "^btusb " /proc/modules 2>/dev/null && return 0
+  [ -f "$K/btusb.ko" ] || { echo "[!] $K/btusb.ko missing" >&2; return 1; }
+  grep -q "^ecc " /proc/modules 2>/dev/null || insmod "$K/ecc.ko" 2>&1 || return 1
+  grep -q "^ecdh_generic " /proc/modules 2>/dev/null || insmod "$K/ecdh_generic.ko" 2>&1 || return 1
+  grep -q "^bluetooth " /proc/modules 2>/dev/null || insmod "$K/bluetooth.ko" 2>&1 || return 1
+  for m in btrtl btintel btbcm; do
+    grep -q "^$m " /proc/modules 2>/dev/null || insmod "$K/$m.ko" 2>/dev/null || true
+  done
+  grep -q "^btusb " /proc/modules 2>/dev/null || insmod "$K/btusb.ko" 2>&1 || return 1
+  # RFCOMM/BNEP: OBEX file push (Object Push) + PAN need them; without rfcomm,
+  # panel "send file" fails with Protocol-not-supported. Best-effort (missing ok).
+  for m in rfcomm bnep; do
+    grep -q "^$m " /proc/modules 2>/dev/null || insmod "$K/$m.ko" 2>/dev/null || true
+  done
+  sleep 2
+  return 0
+}
+
+ensure_ipc() {
+  # socket file alone means nothing after reboot/crash (stale) - verify a live daemon
+  if [ ! -S /run/dbus/system_bus_socket ] || ! pgrep -f "dbus-daemon --system" >/dev/null 2>&1; then
+    mkdir -p /run/dbus; rm -f /run/dbus/pid /run/dbus/system_bus_socket
+    dbus-daemon --system --fork 2>/dev/null || true; sleep 1
+  fi
+  if ! pgrep -x bluetoothd >/dev/null 2>&1; then
+    mkdir -p /var/lib/bluetooth
+    bluetoothd -n >/tmp/bluetoothd.log 2>&1 &
+    sleep 3
+  fi
+}
+
+ensure_panel_icon() {
+  # Panel BT icon (blueman-applet) needs the Termux:X11 server up.
+  local disp=""
+  for s in /tmp/.X11-unix/X*; do
+    [ -S "$s" ] || continue
+    disp=":${s##/tmp/.X11-unix/X}"
+    DISPLAY="$disp" xdpyinfo >/dev/null 2>&1 && break || disp=""
+  done
+  if [ -z "${disp:-}" ] || [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    echo "[*] No live X server - panel icon skipped. Open Termux:X11, then re-run 'usbbt on'."
+    return 0
+  fi
+  if pgrep -x blueman-applet >/dev/null 2>&1 && grep -q "Could not connect" /tmp/blueman.log 2>/dev/null; then
+    echo "[*] blueman-applet zombie (bus errors in log) - restarting."
+    pkill -x blueman-applet 2>/dev/null || true; sleep 1; rm -f /tmp/blueman.log
+  fi
+  if ! pgrep -x blueman-applet >/dev/null 2>&1 && [ -x /bin/blueman-applet ]; then
+    DISPLAY="$disp" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+      blueman-applet >/tmp/blueman.log 2>&1 &
+    sleep 3
+  fi
+  if pgrep -x blueman-applet >/dev/null 2>&1 && ! grep -q "Could not connect" /tmp/blueman.log 2>/dev/null; then
+    echo "[+] Panel BT icon (blueman-applet) on DISPLAY=$disp."
+  else
+    echo "[!] Panel BT icon unhealthy - re-run 'usbbt on' with desktop open."
+  fi
+}
+
+case "${1:-status}" in
+  on)
+    case "$(lsusb 2>/dev/null || true)" in
+      *33fa:0012*) ;;
+      *) echo "[!] USB 33fa:0012 not seen. Plug OTG adapter, then re-run." ;;
+    esac
+    ensure_stack || exit 1
+    IF=$(usb_hci) || { echo "[!] Driver loaded but no USB hci. Unplug/replug OTG, wait 3s, re-run 'usbbt on'." >&2; exit 1; }
+    [ -n "${IF:-}" ] || exit 1
+    # no autosuspend on BT USB (Barrot is timing-sensitive)
+    for p in /sys/bus/usb/devices/*; do
+      [ -f "$p/idVendor" ] || continue
+      if [ "$(cat "$p/idVendor" 2>/dev/null)" = "33fa" ]; then echo on > "$p/power/control" 2>/dev/null || true; fi
+    done
+    rfkill unblock bluetooth 2>/dev/null || true
+    hciconfig "$IF" up 2>&1 || { echo "[!] hci up failed. dmesg:" >&2; dmesg 2>/dev/null | grep -iE "0x1004|tx timeout" | tail -n 3 >&2; exit 1; }
+    ensure_ipc
+    ensure_panel_icon
+    echo "[+] usbbt ON: $IF $(hciconfig "$IF" 2>/dev/null | grep -oE "UP RUNNING|UP|DOWN" | head -n1)"
+    hciconfig "$IF" 2>/dev/null | head -n 4
+    echo "[*] Tools: bluetoothctl, hcitool scan, bettercap ('bettercap -iface <net>'); BLE lescan limited on this chip, use bluetoothctl discovery."
+    ;;
+  off)
+    IF=$(usb_hci) || { echo "[*] No USB hci (unplugged?). Nothing to turn off."; exit 0; }
+    hciconfig "$IF" down 2>/dev/null || true
+    echo "[+] usbbt OFF: $IF down (driver stays loaded for replug)."
+    ;;
+  status)
+    echo "--- USB device ---"; lsusb 2>/dev/null | grep -i "33fa:0012" || echo "not plugged"
+    echo "--- driver ---"; grep -E "^(ecc|ecdh_generic|bluetooth|btusb|btrtl) " /proc/modules 2>/dev/null || echo "stack not loaded"
+    echo "--- hci ---"
+    IF=$(usb_hci) && hciconfig "$IF" 2>/dev/null | head -n 5 || echo "no USB hci"
+    echo "--- services ---"
+    pgrep -x bluetoothd >/dev/null && echo "bluetoothd running" || echo "bluetoothd stopped"
+    ;;
+  *)
+    echo "Usage: usbbt {on|off|status}"; exit 1;;
+esac

@@ -1,0 +1,39 @@
+#!/bin/bash
+# usb-radio-boot - background layer for the USB radio toolkit.
+#
+# Starts the always-on helpers only. It deliberately does NOT load drivers:
+# the USB stack replaces the vendor cfg80211 and that swap must be explicit
+# (`usbwlan on`) so it can never happen by accident at boot.
+#
+#   - usbwlan watch : hotplug keeper, renames a replugged dongle back to
+#                     usbwlan0/usbwlan1 and relaunches its panel icon
+#   - panel icons   : one tray icon per adapter, on the chroot display
+#
+# Safe to run more than once.
+
+set -uo pipefail
+LOG=/tmp/usb-radio-boot.log
+say() { printf '%s\n' "$*" >>"$LOG" 2>/dev/null; }
+
+command -v usbwlan >/dev/null 2>&1 || exit 0
+
+# do not double-start
+if pgrep -f "usbwlan watch" >/dev/null 2>&1; then
+  say "watch already running"
+else
+  setsid usbwlan watch >>"$LOG" 2>&1 &
+  say "watch started pid $!"
+fi
+
+# panel icons need the X display of the chroot desktop
+if [ -z "${DISPLAY:-}" ]; then
+  for d in :1 :0; do
+    [ -e "/tmp/.X11-unix/X${d#:}" ] && { DISPLAY=$d; export DISPLAY; break; }
+  done
+fi
+if [ -n "${DISPLAY:-}" ] && command -v usbwlan >/dev/null 2>&1; then
+  usbwlan tray >>"$LOG" 2>&1 || true
+  say "tray requested on DISPLAY=$DISPLAY"
+else
+  say "no X display found; tray icons skipped"
+fi

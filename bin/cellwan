@@ -1,0 +1,92 @@
+#!/bin/bash
+# cellwan - Phone cellular data (rmnet) internet for Parrot chroot (OnePlus 11R)
+# Usage: cellwan on|off|status
+#   on     : default route via active rmnet (metric 500, wifi wins when up) + DNS
+#   off    : remove cellular default route(s), leave everything else alone
+#   status : rmnet state / routes / DNS / connectivity test
+# Coexists with usbwlan/11rwlan: never touches wifi ifaces, NM, or drivers.
+# Re-run `cellwan on` after wifi connect/disconnect (NM rewrites routes/resolv.conf).
+set -uo pipefail
+METRIC=500
+DNS1="8.8.8.8"
+DNS2="1.1.1.1"
+
+cell_iface() {
+  # active cellular iface = rmnet_* carrying an IPv4 address (Android data up)
+  for i in /sys/class/net/rmnet_data*; do
+    [ -d "$i" ] || continue
+    IF=$(basename "$i")
+    case "$(ip -4 -o addr show dev "$IF" 2>/dev/null)" in
+      *"inet "*) echo "$IF"; return 0;;
+    esac
+  done
+  return 1
+}
+
+cell_gw() {
+  # gateway: scan ALL tables (chroot has no Android table-name map,
+  # e.g. table rmnet_data2 == 1022). First default via our iface wins.
+  local IF="$1" GW
+  GW=$(ip route show table all 2>/dev/null | awk -v IF="$IF" '$1=="default" && $2=="via" {for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)==IF){print $3; exit}}')
+  [ -n "${GW:-}" ] && { echo "$GW"; return 0; }
+  echo "[!] No gateway for $IF in any table (mobile data down?)." >&2
+  return 1
+}
+
+ensure_dns() {
+  for d in "$DNS1" "$DNS2"; do
+    grep -qE "^nameserver[[:space:]]+$d([[:space:]]|$)" /etc/resolv.conf 2>/dev/null \
+      || echo "nameserver $d" >> /etc/resolv.conf 2>/dev/null || true
+  done
+}
+
+case "${1:-status}" in
+  on)
+    rm -f /tmp/cellwan.disabled 2>/dev/null || true
+    WPID=$(cat /tmp/cellwan-watch.pid 2>/dev/null || true)
+    if [ -n "${WPID:-}" ] && grep -q "cellwan-watch" /proc/$WPID/cmdline 2>/dev/null; then
+      echo "[*] cellwan-watch already running (pid $WPID)."
+    else
+      setsid nohup /usr/local/bin/cellwan-watch >/dev/null 2>&1 < /dev/null &
+      echo "[*] cellwan-watch started (repairs bridge every 20s + on wifi events)."
+    fi
+    IF=$(cell_iface) || { echo "[!] No rmnet interface with IP - is mobile data ON (Android)?" >&2; exit 1; }
+    GW=$(cell_gw "$IF") || exit 1
+    ip link set "$IF" up 2>/dev/null || true
+    ip route replace default via "$GW" dev "$IF" metric $METRIC 2>/dev/null \
+      || { echo "[!] Cannot set route (need root)." >&2; exit 1; }
+    ensure_dns
+    echo "[+] cellwan ON: default via $GW dev $IF metric $METRIC"
+    ip route show default 2>/dev/null | head -n 4
+    echo "--- test ---"
+    ping -c1 -W4 "$DNS1" >/dev/null 2>&1 && echo "[+] ping $DNS1 OK" || echo "[!] ping failed (data may be down)"
+    getent hosts google.com 2>/dev/null | head -n1 || echo "[!] DNS failed"
+    echo "[*] Wifi (usbwlan/11rwlan) untouched; wifi default (if any) still wins. Re-run after wifi changes."
+    ;;
+  off)
+    REMOVED=0
+    for r in /sys/class/net/rmnet_data*; do
+      [ -d "$r" ] || continue
+      IF=$(basename "$r")
+      while ip route del default dev "$IF" 2>/dev/null; do REMOVED=1; done
+    done
+    touch /tmp/cellwan.disabled 2>/dev/null || true
+    [ "$REMOVED" = "1" ] && echo "[+] cellwan OFF: cellular default route(s) removed." \
+      || echo "[*] No cellular default route present."
+    ;;
+  status)
+    echo "--- cellular interfaces ---"
+    IF=$(cell_iface) && { echo "active: $IF"; ip -4 -o addr show dev "$IF" 2>/dev/null; echo "gw: $(cell_gw "$IF" 2>/dev/null || echo ?)"; } \
+      || echo "no rmnet with IP (mobile data off?)"
+    echo "--- default routes (main table) ---"; ip route show default 2>/dev/null || echo "none"
+    echo "--- DNS ---"; grep -E "^nameserver" /etc/resolv.conf 2>/dev/null || echo "no nameservers!"
+    echo "--- auto-keep ---"
+    [ -e /tmp/cellwan.disabled ] && echo "auto-repair: PAUSED (cellwan off)" || echo "auto-repair: active"
+    WPID=$(cat /tmp/cellwan-watch.pid 2>/dev/null || true); if [ -n "${WPID:-}" ] && grep -q "cellwan-watch" /proc/$WPID/cmdline 2>/dev/null; then echo "watchdog: running (pid $WPID)"; else echo "watchdog: stopped (run cellwan on)"; fi
+    echo "--- test ---"
+    ping -c1 -W4 "$DNS1" >/dev/null 2>&1 && echo "[+] ping $DNS1 OK" || echo "[-] ping failed"
+    getent hosts google.com 2>/dev/null | head -n1 || echo "[-] DNS failed"
+    ;;
+  *)
+    echo "Usage: cellwan {on|off|status}"; exit 1;;
+esac

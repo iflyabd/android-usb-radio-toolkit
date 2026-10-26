@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""usbwlan-proxy - tiny IPv4-only HTTP/CONNECT forward proxy for Termux via Parrot USB wifi.
+
+Listens on 127.0.0.1:18080 (shared net ns, reachable from Termux).
+Parrot has working DNS+internet via mt7601u (wlx...); Termux system resolver
+(netd) does not know about that iface, so Termux uses this proxy for HTTP/HTTPS.
+
+Usage: usbwlan-proxy {start|stop|restart|status|run}
+  start   : daemonize (nohup), pid in /tmp/usbwlan-proxy.pid
+  stop    : kill daemon
+  status  : show pid + listening socket + Parrot usbwlan state
+  run     : foreground (for debugging)
+"""
+import os
+import socket
+import select
+import sys
+import threading
+
+HOST = "127.0.0.1"
+PORT = 18080
+PIDFILE = "/tmp/usbwlan-proxy.pid"
+LOGFILE = "/tmp/usbwlan-proxy.log"
+BUFSIZE = 65536
+
+def connect4(host, port, timeout=10):
+    # IPv4-only (Parrot wlx has no usable IPv6 route; getaddrinfo may
+    # return IPv6 first and stall). Try each IPv4 addr in turn.
+    last = None
+    for af, st, proto, _, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        try:
+            s = socket.socket(af, st, proto)
+            s.settimeout(timeout)
+            s.connect(sa)
+            return s
+        except Exception as e:
+            last = e
+            try:
+                s.close()
+            except Exception:
+                pass
+    raise OSError("IPv4 connect to %s:%s failed: %r" % (host, port, last))
+
+def log(msg):
+    try:
+        with open(LOGFILE, "a") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
+
+def relay(a, b):
+    try:
+        while True:
+            r, _, _ = select.select([a, b], [], [], 60)
+            if not r:
+                break
+            for s in r:
+                o = b if s is a else a
+                data = s.recv(BUFSIZE)
+                if not data:
+                    return
+                o.sendall(data)
+    except Exception:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+def handle(client):
+    try:
+        client.settimeout(10)
+        req = b""
+        while b"\r\n\r\n" not in req:
+            chunk = client.recv(BUFSIZE)
+            if not chunk:
+                return
+            req += chunk
+            if len(req) > 65536:
+                return
+        try:
+            head = req.decode("iso-8859-1")
+        except Exception:
+            return
+        lines = head.split("\r\n")
+        method, target = lines[0].split()[:2]
+        if method.upper() == "CONNECT":
+            hostport = target
+            if ":" not in hostport:
+                hostport += ":443"
+            host, port = hostport.rsplit(":", 1)
+            upstream = connect4(host, int(port), timeout=10)
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            client.settimeout(None)
+            upstream.settimeout(None)
+            relay(client, upstream)
+            return
+        # plain HTTP: absolute URI http://host[:port]/path
+        url = target
+        if url.startswith("http://"):
+            rest = url[7:]
+        else:
+            rest = url
+        slash = rest.find("/")
+        hostport = rest if slash == -1 else rest[:slash]
+        path = "/" if slash == -1 else rest[slash:]
+        if ":" in hostport:
+            host, port = hostport.rsplit(":", 1)
+            port = int(port)
+        else:
+            host, port = hostport, 80
+        upstream = connect4(host, port, timeout=10)
+        # rewrite request line to origin-form
+        new_head = lines[0].split()
+        new_head[1] = path
+        out = " ".join(new_head) + "\r\n" + "\r\n".join(lines[1:]) + "\r\n\r\n"
+        # strip proxy-only headers
+        filtered = []
+        for ln in out.split("\r\n"):
+            if ln.lower().startswith("proxy-"):
+                continue
+            filtered.append(ln)
+        upstream.sendall("\r\n".join(filtered).encode("iso-8859-1"))
+        # remainder of body if pipelined
+        idx = req.find(b"\r\n\r\n") + 4
+        if len(req) > idx:
+            upstream.sendall(req[idx:])
+        upstream.settimeout(None)
+        client.settimeout(None)
+        relay(client, upstream)
+    except Exception as e:
+        log("handle error: %r" % (e,))
+        try:
+            client.close()
+        except Exception:
+            pass
+
+def serve():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, PORT))
+    srv.listen(50)
+    log("listening on %s:%d" % (HOST, PORT))
+    while True:
+        c, _ = srv.accept()
+        t = threading.Thread(target=handle, args=(c,), daemon=True)
+        t.start()
+
+def pid_alive():
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "run":
+        serve()
+    elif cmd == "start":
+        pid = pid_alive()
+        if pid:
+            print("[*] already running (pid %d)." % pid)
+            return 0
+        import subprocess
+        with open(LOGFILE, "a") as lf:
+            lf.write("--- start ---\n")
+        p = subprocess.Popen([sys.executable, __file__, "run"],
+                             stdout=open(LOGFILE, "a"), stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(PIDFILE, "w") as f:
+            f.write(str(p.pid))
+        print("[+] started (pid %d) on %s:%d." % (p.pid, HOST, PORT))
+        return 0
+    elif cmd == "stop":
+        pid = pid_alive()
+        if not pid:
+            try:
+                os.unlink(PIDFILE)
+            except Exception:
+                pass
+            print("[*] not running.")
+            return 0
+        import signal, time
+        os.kill(pid, signal.SIGTERM)
+        time.sleep(1)
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            os.unlink(PIDFILE)
+        except Exception:
+            pass
+        print("[+] stopped.")
+        return 0
+    elif cmd == "restart":
+        import subprocess
+        subprocess.call([sys.executable, __file__, "stop"])
+        return subprocess.call([sys.executable, __file__, "start"])
+    else:  # status
+        pid = pid_alive()
+        if pid:
+            print("proxy: running (pid %d) on %s:%d" % (pid, HOST, PORT))
+        else:
+            print("proxy: stopped")
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(3)
+            s.connect((HOST, PORT))
+            s.close()
+            print("listen: OK (%s:%d reachable)" % (HOST, PORT))
+        except Exception as e:
+            print("listen: FAIL (%r)" % (e,))
+        return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

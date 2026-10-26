@@ -1,0 +1,79 @@
+#!/bin/bash
+# USB WLAN internet opt-in prompt for wlan0 (MT7601U, Ralink 148f:7601)
+# Usage: ./usbwlan-internet-ask.sh [--yes [SSID]] [--no] [--status]
+# Default (no args): interactive ask, then apply choice.
+set -e
+IFACE="wlan0"
+
+status() {
+  echo "=== USB WLAN status ==="
+  ip link show "$IFACE" 2>&1 | head -n 2 || true
+  nmcli device status | grep -E "DEVICE|$IFACE" || true
+  echo "--- visible networks (rescan) ---"
+  nmcli device wifi list --rescan yes 2>&1 | head -n 20 || true
+  echo "--- saved connections ---"
+  nmcli -f NAME,UUID,AUTOCONNECT connection show | grep -E "NAME|fh_|iPhone" || true
+}
+
+connect_best() {
+  local ssid="${1:-}"
+  nmcli radio wifi on
+  ip link set "$IFACE" up || true
+  nmcli device set "$IFACE" autoconnect yes || true
+  if [ -n "$ssid" ]; then
+    echo "Connecting $IFACE to saved connection '$ssid'..."
+    nmcli connection up "$ssid" ifname "$IFACE"
+  else
+    # Auto: try strongest saved network visible, fallback to autoconnect
+    echo "Auto-connecting $IFACE (NetworkManager picks best saved network)..."
+    # Try fh_274f38 first (strongest seen, signal 59), then fh_27bc28
+    if nmcli connection up "fh_274f38" ifname "$IFACE" 2>&1; then
+      return 0
+    fi
+    if nmcli connection up "fh_27bc28" ifname "$IFACE" 2>&1; then
+      return 0
+    fi
+    nmcli device connect "$IFACE"
+  fi
+}
+
+stay_offline() {
+  echo "Keeping $IFACE UP but disconnected (no internet via USB WLAN)..."
+  nmcli device disconnect "$IFACE" 2>&1 || true  # fails if already disconnected = fine
+  # Keep radio + iface UP so user can opt-in later without replug
+  nmcli radio wifi on
+  ip link set "$IFACE" up || true
+}
+
+ask() {
+  status
+  echo ""
+  echo "Do you want internet access from USB WLAN ($IFACE, MT7601U)?"
+  read -r -p "[y/N] " ans
+  case "$ans" in
+    [yY]|[yY][eE][sS])
+      echo ""
+      echo "Which network? [1] fh_274f38 (strongest) [2] fh_27bc28 [3] Auto/best"
+      read -r -p "Choice [1/2/3, default=1]: " c
+      case "$c" in
+        2) connect_best "fh_27bc28" ;;
+        3|"") [ "$c" = "" ] && connect_best "fh_274f38" || connect_best "" ;;
+        *) connect_best "fh_274f38" ;;
+      esac
+      echo "Done. Current state:"
+      nmcli device status | grep -E "DEVICE|$IFACE" || true
+      ;;
+    *)
+      stay_offline
+      echo "Done. $IFACE stays offline."
+      nmcli device status | grep -E "DEVICE|$IFACE" || true
+      ;;
+  esac
+}
+
+case "${1:-}" in
+  --yes) connect_best "${2:-fh_274f38}" ;;
+  --no) stay_offline ;;
+  --status) status ;;
+  *) ask ;;
+esac

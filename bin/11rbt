@@ -1,0 +1,33 @@
+#!/bin/bash
+# 11rbt - OnePlus 11R builtin Bluetooth manager for Parrot chroot.
+# Honest scope: the internal controller is owned by Android
+# (android.hardware.bluetooth@1.0-service-qti holds its UART; bt_power rfkill
+# is Android-driven and chroot writes don't stick; hciattach has no free port).
+# There is NO BlueZ hci for builtin in chroot - BlueZ tools use `usbbt` (hci0).
+# Usage: 11rbt on|off|status
+#   on     : unblock bt rfkill (attempt), report Android BT state.
+#   off    : block bt rfkill (attempt) so builtin radio stays quiet.
+#   status : rfkill + HAL + hci truth table.
+set -uo pipefail
+
+case "${1:-status}" in
+  on)
+    rfkill unblock bluetooth 2>/dev/null || true
+    echo "[*] Requested builtin BT on (rfkill unblock attempted)."
+    echo "    Truth: HCI stays Android-owned; use 'usbbt on' for BlueZ tools."
+    ;;
+  off)
+    rfkill block bluetooth 2>/dev/null || true
+    echo "[+] Requested builtin BT off (rfkill block attempted)."
+    echo "    Also toggle Bluetooth OFF in Android Settings to fully silence it."
+    ;;
+  status)
+    echo "--- rfkill ---"; rfkill list bluetooth 2>/dev/null || echo "no bt rfkill"
+    echo "--- Android BT HAL ---"
+    ps aux 2>/dev/null | grep -E "hardware.bluetooth" | grep -v grep | head -n 2 || echo "HAL not visible"
+    echo "--- BlueZ hci (all belong to USB; builtin has none in chroot) ---"
+    hciconfig 2>/dev/null | head -n 6 || echo "no hci (run 'usbbt on' for USB)"
+    ;;
+  *)
+    echo "Usage: 11rbt {on|off|status}"; exit 1;;
+esac

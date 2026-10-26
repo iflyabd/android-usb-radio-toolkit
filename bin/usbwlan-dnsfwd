@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""usbwlan-dnsfwd - TCP->UDP DNS forwarder for SocksDroid via Parrot USB wifi.
+
+Listens on 127.0.0.1:5353 TCP (shared net ns). SocksDroid does DNS over TCP,
+but this hotspot's gateway (192.168.1.1) refuses TCP/53, and device-wide DNAT
+redirects all TCP/53 to it - so TCP DNS to anywhere fails. This daemon accepts
+TCP DNS queries and re-sends them as UDP to the gateway (which serves UDP/53).
+
+Point SocksDroid at: DNS Server=127.0.0.1  DNS Port (TCP)=5353.
+
+Usage: usbwlan-dnsfwd {start|stop|restart|status|run}
+"""
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HOST = "127.0.0.1"
+PORT = 5353
+PIDFILE = "/tmp/usbwlan-dnsfwd.pid"
+LOGFILE = "/tmp/usbwlan-dnsfwd.log"
+
+
+def log(msg):
+    try:
+        with open(LOGFILE, "a") as f:
+            f.write(time.strftime("%F %T ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def gateways():
+    """Candidate UDP DNS upstreams: live wlx gateway first, then public."""
+    gw = ""
+    try:
+        out = subprocess.check_output(["ip", "route", "show", "default"],
+                                      stderr=subprocess.DEVNULL).decode()
+        m = re.search(r"via (\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            gw = m.group(1)
+    except Exception:
+        pass
+    cands = []
+    for ip in (gw, "192.168.1.1", "8.8.8.8"):
+        if ip and ip not in cands:
+            cands.append(ip)
+    return cands
+
+
+def recvn(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise OSError("eof")
+        buf += chunk
+    return buf
+
+
+def handle(client):
+    peer = ""
+    try:
+        peer = str(client.getpeername())
+    except Exception:
+        pass
+    try:
+        client.settimeout(15)
+        while True:
+            hdr = recvn(client, 2)
+            (ln,) = struct.unpack("!H", hdr)
+            if ln < 12 or ln > 4096:
+                return
+            query = recvn(client, ln)
+            resp = None
+            for upstream in gateways():
+                try:
+                    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    u.settimeout(6)
+                    u.sendto(query, (upstream, 53))
+                    resp, _ = u.recvfrom(4096)
+                    u.close()
+                    break
+                except Exception as e:
+                    log("udp %s:53 failed: %r" % (upstream, e))
+                    continue
+            if resp is None:
+                return
+            client.sendall(struct.pack("!H", len(resp)) + resp)
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def serve():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, PORT))
+    srv.listen(20)
+    log("listening on %s:%d" % (HOST, PORT))
+    while True:
+        try:
+            c, _ = srv.accept()
+        except Exception as e:
+            log("accept error (daemon survives): %r" % (e,))
+            time.sleep(0.2)
+            continue
+        try:
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+        except Exception as e:
+            log("thread spawn error: %r" % (e,))
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def port_listening():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect((HOST, PORT))
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def pid_alive():
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+    except Exception:
+        return None
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            cmd = f.read().decode("utf-8", "replace")
+        if "usbwlan-dnsfwd" not in cmd:
+            return None
+    except Exception:
+        return None
+    return pid
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "run":
+        serve()
+    elif cmd == "start":
+        pid = pid_alive()
+        if pid:
+            if port_listening():
+                print("[*] already running (pid %d)." % pid)
+                return 0
+            print("[!] pid %d alive but port closed - stale, restarting." % pid)
+            try:
+                os.unlink(PIDFILE)
+            except Exception:
+                pass
+        with open(LOGFILE, "a") as lf:
+            lf.write("--- start ---\n")
+        p = subprocess.Popen([sys.executable, __file__, "run"],
+                             stdout=open(LOGFILE, "a"), stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(PIDFILE, "w") as f:
+            f.write(str(p.pid))
+        print("[+] started (pid %d) on %s:%d." % (p.pid, HOST, PORT))
+        return 0
+    elif cmd == "stop":
+        pid = pid_alive()
+        if not pid:
+            try:
+                os.unlink(PIDFILE)
+            except Exception:
+                pass
+            print("[*] not running.")
+            return 0
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        time.sleep(1)
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            os.unlink(PIDFILE)
+        except Exception:
+            pass
+        print("[+] stopped.")
+        return 0
+    elif cmd == "restart":
+        subprocess.call([sys.executable, __file__, "stop"])
+        return subprocess.call([sys.executable, __file__, "start"])
+    else:
+        pid = pid_alive()
+        if pid:
+            print("dnsfwd: running (pid %d) on %s:%d" % (pid, HOST, PORT))
+        else:
+            print("dnsfwd: stopped (or stale pidfile)")
+        if port_listening():
+            print("listen: OK (%s:%d reachable)" % (HOST, PORT))
+        else:
+            print("listen: FAIL (backend down - run 'usbwlan-dnsfwd start')")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
