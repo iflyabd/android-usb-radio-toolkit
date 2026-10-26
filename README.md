@@ -20,6 +20,14 @@ cellwan on            -> cellular default route for the chroot
 * [docs/DRIVERS.md](docs/DRIVERS.md) — module versions, load order, paths.
 * [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — symptoms and fixes.
 
+## Related repos
+
+* **[wifi-tools-phone-patches](https://github.com/iflyabd/wifi-tools-phone-patches)**
+  — wifite, wifiphisher, fluxion, fern, kismet, wash, reaver, bully,
+  hcxdumptool, bettercap and mdk4 patched for these two radios.
+* **[airgeddon-phone](https://github.com/iflyabd/airgeddon-phone)** — patched
+  airgeddon with the same radio rules.
+
 ## What you get
 
 | Command | What it does |
