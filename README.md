@@ -14,6 +14,12 @@ usbbt on              -> USB Bluetooth stack + hci up
 cellwan on            -> cellular default route for the chroot
 ```
 
+## Documentation
+
+* **[USAGE.md](USAGE.md)** — complete command guide with recipes.
+* [docs/DRIVERS.md](docs/DRIVERS.md) — module versions, load order, paths.
+* [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — symptoms and fixes.
+
 ## What you get
 
 | Command | What it does |
